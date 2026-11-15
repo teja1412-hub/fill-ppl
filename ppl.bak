@@ -1,0 +1,23 @@
+#lang racket
+(require (rename-in math/distributions [sample dist-sample]))
+
+;; --- Try the distributions ---
+
+;; Poisson: counts of events. Mean 5 = "5 orders per second on average"
+(define p (poisson-dist 5))
+(dist-sample p)          ; one random count, e.g. 4.0
+(pdf p 6)                ; chance of exactly 6 → about 0.146
+(pdf p 6 #t)             ; log of that chance → about -1.92
+
+;; Gamma: our prior on the rate. Arguments are SHAPE and SCALE.
+(define g (gamma-dist 2.0 1.0))
+(dist-sample g)
+
+;; Normal: used for the drift nudge
+(define n (normal-dist 0 0.1))
+(dist-sample n)
+
+;; Bernoulli: a coin flip with bias 0.7
+(define b (bernoulli-dist 0.7))
+(dist-sample b)          ; 0 or 1 — check what form it prints in
+(pdf b 1)                ; chance of heads → 0.7

@@ -242,7 +242,7 @@ exact-mean
 (for ([t '(1 2 3 4 5 7)])
   (printf "Type ~a: ~a\n" t (count (λ (m) (= (msg-type m) t)) msgs)))
 
-;; Executions that filled BUY limit orders (type 4 or 5, direction 1), per bin
+;; Visible executions that filled BUY limit orders (type 4, direction 1), per bin
 (define day-start 34200.0)   ; 9:30 AM
 (define day-end   57600.0)   ; 4:00 PM
 (define bin-seconds 10)
@@ -251,7 +251,7 @@ exact-mean
   (define n-bins (exact-ceiling (/ (- day-end day-start) bin-seconds)))
   (define v (make-vector n-bins 0))
   (for ([m msgs])
-    (when (and (memv (msg-type m) '(4 5)) (= (msg-dir m) 1))
+    (when (and (memv (msg-type m) '(4)) (= (msg-dir m) 1))
       (define i (exact-floor (/ (- (msg-time m) day-start) bin-seconds)))
       (when (< -1 i n-bins)
         (vector-set! v i (add1 (vector-ref v i))))))
@@ -263,12 +263,15 @@ exact-mean
 
 ;; Run SMC on the whole day
 (define real-history '())
+(define real-states '())
 (void (smc (λ () (drifting-model real-counts
-                                 #:prior-scale (/ (mean real-counts) 2.0)))
+                                 #:prior-scale (/ (mean (take real-counts 1170)) 2.0)))
            1000
-           #:on-step (λ (states)
-                       (set! real-history (cons (summarize states) real-history)))))
+           #:on-step (λ (states) 
+                       (set! real-history (cons (summarize states) real-history))
+                       (set! real-states (cons (take states 100) real-states)))))
 (set! real-history (reverse real-history))
+(define real-states-v (list->vector (reverse real-states)))
 
 ;; Plot inferred activity over the day (x-axis in hours)
 (define (bin->hour i) (+ 9.5 (/ (* i bin-seconds) 3600.0)))
@@ -291,3 +294,130 @@ exact-mean
 (printf "Variance-to-mean ratio: ~a\n"
         (exact->inexact (/ (variance real-counts) (mean real-counts))))
 
+;; ================= Real data, part 2: fill outcomes and predictions =================
+
+;; Order book rows (level 1): best ask price/size, best bid price/size
+(struct book (ask-p ask-s bid-p bid-s))
+(define books
+  (list->vector
+   (for/list ([line (file->lines book-file)])
+     (define f (parse-line line))
+     (book (first f) (second f) (third f) (fourth f)))))
+(define msgv (list->vector msgs))
+(printf "Rows match: ~a\n" (= (vector-length books) (vector-length msgv)))
+
+;; First visible execution time for each order ID
+(define first-exec (make-hash))
+(for ([m msgs])
+  (when (and (= (msg-type m) 4) (not (hash-has-key? first-exec (msg-id m))))
+    (hash-set! first-exec (msg-id m) (msg-time m))))
+
+(define T 10.0)   ; fill window in seconds (one bin)
+
+;; First full cancellation time for each order ID
+(define first-cancel (make-hash))
+(for ([m msgs])
+  (when (and (= (msg-type m) 3) (not (hash-has-key? first-cancel (msg-id m))))
+    (hash-set! first-cancel (msg-id m) (msg-time m))))
+
+;; Did the owner cancel this order within T, before any execution?
+(define (self-cancelled? m)
+  (define cx (hash-ref first-cancel (msg-id m) #f))
+  (define ex (hash-ref first-exec (msg-id m) #f))
+  (and cx
+       (<= (- cx (msg-time m)) T)
+       (or (not ex) (< cx ex))))
+
+;; Average size of buy-side executions, to convert shares ahead → executions needed
+(define avg-exec-size
+  (exact->inexact
+   (mean (for/list ([m msgs]
+                    #:when (and (memv (msg-type m) '(4)) (= (msg-dir m) 1)))
+           (msg-size m)))))
+
+;; One record per new buy order joining the existing best bid
+(struct rec (time bin ahead k filled))
+(define records
+  (for/list ([i (in-range 1 (vector-length msgv))]
+             #:when (let ([m (vector-ref msgv i)]
+                          [b (vector-ref books (sub1 i))])
+                      (and (= (msg-type m) 1) (= (msg-dir m) 1)
+                           (= (msg-price m) (book-bid-p b))
+                           (>= (msg-time m) (+ day-start bin-seconds))
+                           (<= (msg-time m) (- day-end T))
+                           (not (self-cancelled? m)))))
+    (define m (vector-ref msgv i))
+    (define ahead (book-bid-s (vector-ref books (sub1 i))))
+    (define ex (hash-ref first-exec (msg-id m) #f))
+    (rec (msg-time m)
+         (exact-floor (/ (- (msg-time m) day-start) bin-seconds))
+         ahead
+         (add1 (exact-floor (/ ahead avg-exec-size)))
+         (and ex (<= (- ex (msg-time m)) T) #t))))
+
+;; Train on the morning, test on the afternoon
+(define split-time 45900.0)   ; 12:45 PM
+(define train (filter (λ (r) (< (rec-time r) split-time)) records))
+(define test  (filter (λ (r) (>= (rec-time r) split-time)) records))
+(define (filled->num r) (if (rec-filled r) 1 0))
+(printf "Orders at best bid: ~a (train ~a, test ~a)\n"
+        (length records) (length train) (length test))
+(printf "Fraction filled within ~a s: ~a\n" T
+        (exact->inexact (mean (map filled->num records))))
+(printf "Average execution size: ~a shares\n" avg-exec-size)
+
+;; P(at least k executions in the window) given a rate per 10-second bin
+(define (p-fill rate k) (- 1.0 (cdf (poisson-dist rate) (- k 1))))
+
+;; --- The four predictors ---
+
+;; 1. Simple frequency: fill rate in the morning for orders needing k executions (capped at 10)
+(define (k-bucket r) (min (rec-k r) 10))
+(define overall-train-rate (exact->inexact (mean (map filled->num train))))
+(define freq-table
+  (for/hash ([g (group-by k-bucket train)])
+    (values (k-bucket (first g)) (exact->inexact (mean (map filled->num g))))))
+(define (pred-freq r) (hash-ref freq-table (k-bucket r) overall-train-rate))
+
+;; 2. Fixed rate: one rate estimated from the morning bins
+(define split-bin (exact-floor (/ (- split-time day-start) bin-seconds)))
+(define fixed-rate (exact->inexact (mean (take real-counts split-bin))))
+(define (pred-fixed r) (p-fill fixed-rate (rec-k r)))
+
+;; 3. Plug-in SMC: the particles' average rate from the previous bin
+(define (prev-states r) (vector-ref real-states-v (sub1 (rec-bin r))))
+(define (pred-plugin r) (p-fill (mean (prev-states r)) (rec-k r)))
+
+;; 4. Full SMC: average the fill probability over the particles
+(define (pred-full r)
+  (mean (for/list ([s (prev-states r)]) (p-fill s (rec-k r)))))
+
+;; --- Scoring ---
+(define (pairs pred recs)
+  (for/list ([r recs]) (cons (pred r) (filled->num r))))
+(define (brier ps)
+  (mean (for/list ([p ps]) (sqr (- (car p) (cdr p))))))
+
+(define ps-freq   (pairs pred-freq test))
+(define ps-fixed  (pairs pred-fixed test))
+(define ps-plugin (pairs pred-plugin test))
+(define ps-full   (pairs pred-full test))
+
+(printf "\nBrier scores on the afternoon (lower is better):\n")
+(printf "  Simple frequency: ~a\n" (brier ps-freq))
+(printf "  Fixed rate:       ~a\n" (brier ps-fixed))
+(printf "  Plug-in SMC:      ~a\n" (brier ps-plugin))
+(printf "  Full SMC:         ~a\n" (brier ps-full))
+
+;; --- Calibration plot ---
+(define (calibration ps)
+  (for/list ([g (group-by (λ (p) (min 9 (exact-floor (* 10 (car p))))) ps)])
+    (vector (mean (map car g)) (exact->inexact (mean (map cdr g))))))
+
+(plot-file (list
+            (function (λ (x) x) 0 1 #:color "gray" #:style 'dot #:label "perfect")
+            (points (calibration ps-full)  #:color "red"  #:sym 'fullcircle #:label "Full SMC")
+            (points (calibration ps-fixed) #:color "blue" #:sym 'fulltriangle #:label "Fixed rate"))
+           "calibration.png"
+           #:x-min 0 #:x-max 1 #:y-min 0 #:y-max 1
+           #:x-label "predicted fill probability" #:y-label "fraction actually filled")

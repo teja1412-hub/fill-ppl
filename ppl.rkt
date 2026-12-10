@@ -158,8 +158,8 @@ exact-mean
           (loop (add1 i) new-rate (cons new-rate rates) (cons c cs))))))
 
 ;; The model: same story, run backwards by SMC
-(define (drifting-model cs)
-  (let loop ([rate (sample (gamma-dist 2.0 2.0))] [cs cs])
+(define (drifting-model cs #:prior-scale [prior-scale 2.0])
+  (let loop ([rate (sample (gamma-dist 2.0 prior-scale))] [cs cs])
     (if (null? cs)
         rate
         (let ([new-rate (* rate (exp (sample (normal-dist 0 0.1))))])
@@ -218,3 +218,76 @@ exact-mean
            #:on-weights (λ (ws) (set! smc-ess (cons (ess ws) smc-ess)))))
 (printf "SMC over 200 seconds: average ESS = ~a, lowest = ~a\n"
         (mean smc-ess) (apply min smc-ess))
+
+;; ================= Real data, part 1 =================
+
+(define msg-file  "data/AAPL_2012-06-21_34200000_57600000_message_1.csv")
+(define book-file "data/AAPL_2012-06-21_34200000_57600000_orderbook_1.csv")
+
+;; One row of the message file
+(struct msg (time type id size price dir))
+
+(define (parse-line line)
+  (map string->number (string-split line ",")))
+
+(define (read-messages path)
+  (for/list ([line (file->lines path)])
+    (define f (parse-line line))
+    (msg (first f) (second f) (third f) (fourth f) (fifth f) (sixth f))))
+
+(define msgs (read-messages msg-file))
+(printf "Messages: ~a\n" (length msgs))
+
+;; How many of each event type
+(for ([t '(1 2 3 4 5 7)])
+  (printf "Type ~a: ~a\n" t (count (λ (m) (= (msg-type m) t)) msgs)))
+
+;; Executions that filled BUY limit orders (type 4 or 5, direction 1), per bin
+(define day-start 34200.0)   ; 9:30 AM
+(define day-end   57600.0)   ; 4:00 PM
+(define bin-seconds 10)
+
+(define (execution-counts msgs)
+  (define n-bins (exact-ceiling (/ (- day-end day-start) bin-seconds)))
+  (define v (make-vector n-bins 0))
+  (for ([m msgs])
+    (when (and (memv (msg-type m) '(4 5)) (= (msg-dir m) 1))
+      (define i (exact-floor (/ (- (msg-time m) day-start) bin-seconds)))
+      (when (< -1 i n-bins)
+        (vector-set! v i (add1 (vector-ref v i))))))
+  (vector->list v))
+
+(define real-counts (execution-counts msgs))
+(printf "Bins: ~a, average executions per bin: ~a\n"
+        (length real-counts) (exact->inexact (mean real-counts)))
+
+;; Run SMC on the whole day
+(define real-history '())
+(void (smc (λ () (drifting-model real-counts
+                                 #:prior-scale (/ (mean real-counts) 2.0)))
+           1000
+           #:on-step (λ (states)
+                       (set! real-history (cons (summarize states) real-history)))))
+(set! real-history (reverse real-history))
+
+;; Plot inferred activity over the day (x-axis in hours)
+(define (bin->hour i) (+ 9.5 (/ (* i bin-seconds) 3600.0)))
+
+(plot-file (list
+            (points (for/list ([i (in-naturals)] [c real-counts]) (vector (bin->hour i) c))
+                    #:label "observed count" #:color "gray" #:size 2)
+            (lines (for/list ([i (in-naturals)] [s real-history]) (vector (bin->hour i) (first s)))
+                   #:label "SMC mean" #:color "red")
+            (lines (for/list ([i (in-naturals)] [s real-history]) (vector (bin->hour i) (second s)))
+                   #:label "5%" #:color "pink" #:style 'dot)
+            (lines (for/list ([i (in-naturals)] [s real-history]) (vector (bin->hour i) (third s)))
+                   #:label "95%" #:color "pink" #:style 'dot))
+           "aapl-activity.png"
+           #:x-label "hour of day" #:y-label "buy-side executions per 10 s"
+           #:y-max 80)
+(define (variance xs)
+  (define m (mean xs))
+  (/ (for/sum ([x xs]) (sqr (- x m))) (length xs)))
+(printf "Variance-to-mean ratio: ~a\n"
+        (exact->inexact (/ (variance real-counts) (mean real-counts))))
+

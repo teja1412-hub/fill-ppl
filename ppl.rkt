@@ -98,7 +98,7 @@
   (for/list ([i indices]) (vector-ref pv i)))
 
 
-(define (smc model n #:on-step [on-step void])
+(define (smc model n #:on-step [on-step void] #:on-weights [on-weights void])
   (parameterize ([current-observe-handler
                   (λ (dist value state)
                     (shift k (paused k (pdf dist value #t) state)))])
@@ -108,6 +108,7 @@
          (map done-value particles)]
         [else
          (define weights (normalize (map paused-log-w particles)))
+         (on-weights weights)
          (define chosen (resample particles weights))
          (on-step (map paused-state chosen))   ; report this step's states
          (loop (map resume chosen))]))))
@@ -202,3 +203,18 @@ exact-mean
               #:label "95%" #:color "pink" #:style 'dot))
       "drifting-tracking.png"
       #:x-label "second" #:y-label "rate (orders/sec)")
+
+;; ================= Benchmark: importance sampling vs. SMC =================
+
+;; Importance sampling's ESS as the data gets longer
+(for ([L '(10 25 50 100 200)])
+  (define-values (ans ws)
+    (importance-sampling (λ () (drifting-model (take fake-counts L))) 1000))
+  (printf "Importance sampling, ~a seconds: ESS = ~a of 1000\n" L (ess ws)))
+
+;; SMC's ESS at every step over the full 200 seconds
+(define smc-ess '())
+(void (smc (λ () (drifting-model fake-counts)) 1000
+           #:on-weights (λ (ws) (set! smc-ess (cons (ess ws) smc-ess)))))
+(printf "SMC over 200 seconds: average ESS = ~a, lowest = ~a\n"
+        (mean smc-ess) (apply min smc-ess))

@@ -261,17 +261,24 @@ exact-mean
 (printf "Bins: ~a, average executions per bin: ~a\n"
         (length real-counts) (exact->inexact (mean real-counts)))
 
-;; Run SMC on the whole day
-(define real-history '())
-(define real-states '())
-(void (smc (λ () (drifting-model real-counts
-                                 #:prior-scale (/ (mean (take real-counts 1170)) 2.0)))
-           1000
-           #:on-step (λ (states) 
-                       (set! real-history (cons (summarize states) real-history))
-                       (set! real-states (cons (take states 100) real-states)))))
-(set! real-history (reverse real-history))
-(define real-states-v (list->vector (reverse real-states)))
+;; Run SMC on the whole day, or load the saved results if they exist
+(define cache-file "data/smc-cache.rktd")
+
+(define-values (real-history real-states-v)
+  (if (file-exists? cache-file)
+      (let ([c (file->value cache-file)])
+        (values (first c) (list->vector (second c))))
+      (let ([hist '()] [sts '()])
+        (void (smc (λ () (drifting-model real-counts
+                                         #:prior-scale (/ (mean (take real-counts 1170)) 2.0)))
+                   1000
+                   #:on-step (λ (states)
+                               (set! hist (cons (summarize states) hist))
+                               (set! sts (cons (take states 100) sts)))))
+        (define h (reverse hist))
+        (define s (reverse sts))
+        (with-output-to-file cache-file (λ () (write (list h s))))
+        (values h (list->vector s)))))
 
 ;; Plot inferred activity over the day (x-axis in hours)
 (define (bin->hour i) (+ 9.5 (/ (* i bin-seconds) 3600.0)))
@@ -419,5 +426,74 @@ exact-mean
             (points (calibration ps-full)  #:color "red"  #:sym 'fullcircle #:label "Full SMC")
             (points (calibration ps-fixed) #:color "blue" #:sym 'fulltriangle #:label "Fixed rate"))
            "calibration.png"
+           #:x-min 0 #:x-max 1 #:y-min 0 #:y-max 1
+           #:x-label "predicted fill probability" #:y-label "fraction actually filled")
+
+;; ================= Simulation-based fill prediction, with cancellations =================
+
+;; Real sizes of visible buy-side executions
+(define exec-sizes
+  (list->vector
+   (for/list ([m msgs] #:when (and (= (msg-type m) 4) (= (msg-dir m) 1)))
+     (msg-size m))))
+
+;; Cancelled volume at the best bid during the morning (types 2 and 3, buy side)
+(define train-cancel-volume
+  (for/sum ([i (in-range 1 (vector-length msgv))])
+    (define m (vector-ref msgv i))
+    (if (and (memv (msg-type m) '(2 3)) (= (msg-dir m) 1)
+             (< (msg-time m) split-time)
+             (= (msg-price m) (book-bid-p (vector-ref books (sub1 i)))))
+        (msg-size m)
+        0)))
+
+;; Average queue size at the best bid during the morning
+(define train-avg-bid-size
+  (exact->inexact
+   (mean (for/list ([i (in-range (vector-length msgv))]
+                    #:when (< (msg-time (vector-ref msgv i)) split-time))
+           (book-bid-s (vector-ref books i))))))
+
+;; q: fraction of best-bid shares cancelled within one 10-second window
+(define q (min 0.95 (exact->inexact
+                     (/ train-cancel-volume (* split-bin train-avg-bid-size)))))
+(printf "\nCancellation fraction per 10 s at best bid (q): ~a\n" q)
+
+;; One simulated window: real execution sizes vs. shares effectively ahead
+(define (sim-fill rate ahead cancel?)
+  (define n (exact-round (dist-sample (poisson-dist rate))))
+  (define executed
+    (for/sum ([i n]) (vector-ref exec-sizes (random (vector-length exec-sizes)))))
+  (> executed (if cancel? (* ahead (- 1 q)) ahead)))
+
+;; Predictors: one simulated window per particle (full SMC), or 100 windows (fixed rate)
+(define ((pred-smc-sim cancel?) r)
+  (exact->inexact
+   (mean (for/list ([s (prev-states r)])
+           (if (sim-fill s (rec-ahead r) cancel?) 1 0)))))
+
+(define ((pred-fixed-sim cancel?) r)
+  (exact->inexact
+   (mean (for/list ([i 100])
+           (if (sim-fill fixed-rate (rec-ahead r) cancel?) 1 0)))))
+
+(define ps-smc-sim         (pairs (pred-smc-sim #f) test))
+(define ps-smc-sim-cancel  (pairs (pred-smc-sim #t) test))
+(define ps-fixed-sim-cancel (pairs (pred-fixed-sim #t) test))
+(define ps-constant        (pairs (λ (r) overall-train-rate) test))
+
+(printf "\nBrier scores with simulation (lower is better):\n")
+(printf "  Constant (morning fill rate): ~a\n" (brier ps-constant))
+(printf "  Full SMC, sim, no cancels:    ~a\n" (brier ps-smc-sim))
+(printf "  Full SMC, sim + cancels:      ~a\n" (brier ps-smc-sim-cancel))
+(printf "  Fixed rate, sim + cancels:    ~a\n" (brier ps-fixed-sim-cancel))
+
+(plot-file (list
+            (function (λ (x) x) 0 1 #:color "gray" #:style 'dot #:label "perfect")
+            (points (calibration ps-full) #:color "red" #:sym 'fullcircle
+                    #:label "Full SMC (formula)")
+            (points (calibration ps-smc-sim-cancel) #:color "darkgreen" #:sym 'fullsquare
+                    #:label "Full SMC (sim + cancels)"))
+           "calibration-sim.png"
            #:x-min 0 #:x-max 1 #:y-min 0 #:y-max 1
            #:x-label "predicted fill probability" #:y-label "fraction actually filled")

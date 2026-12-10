@@ -343,7 +343,7 @@ exact-mean
            (msg-size m)))))
 
 ;; One record per new buy order joining the existing best bid
-(struct rec (time bin ahead k filled))
+(struct rec (time bin ahead k filled id))
 (define records
   (for/list ([i (in-range 1 (vector-length msgv))]
              #:when (let ([m (vector-ref msgv i)]
@@ -360,7 +360,8 @@ exact-mean
          (exact-floor (/ (- (msg-time m) day-start) bin-seconds))
          ahead
          (add1 (exact-floor (/ ahead avg-exec-size)))
-         (and ex (<= (- ex (msg-time m)) T) #t))))
+         (and ex (<= (- ex (msg-time m)) T) #t)
+      (msg-id m))))
 
 ;; Train on the morning, test on the afternoon
 (define split-time 45900.0)   ; 12:45 PM
@@ -495,5 +496,86 @@ exact-mean
             (points (calibration ps-smc-sim-cancel) #:color "darkgreen" #:sym 'fullsquare
                     #:label "Full SMC (sim + cancels)"))
            "calibration-sim.png"
+           #:x-min 0 #:x-max 1 #:y-min 0 #:y-max 1
+           #:x-label "predicted fill probability" #:y-label "fraction actually filled")
+
+;; ================= Order-level queue tracking: cancellations ahead =================
+
+;; Replay the day on the buy side, keeping, for each price, the live orders resting there.
+;; When a new buy order arrives, record which orders (and how many shares) are ahead of it.
+(define live (make-hash))            ; price -> list of live order IDs (newest first)
+(define remaining (make-hash))       ; order ID -> remaining shares
+(define ahead-snapshot (make-hash))  ; new order's ID -> list of (ID . shares) ahead of it
+
+(define (remove-live! price id)
+  (hash-update! live price (λ (l) (remove id l)) '()))
+
+(for ([m msgs] #:when (= (msg-dir m) 1))
+  (case (msg-type m)
+    [(1) ; new order: snapshot everyone already at this price, then join the queue
+     (hash-set! ahead-snapshot (msg-id m)
+                (for/list ([id (hash-ref live (msg-price m) '())])
+                  (cons id (hash-ref remaining id 0))))
+     (hash-update! live (msg-price m) (λ (l) (cons (msg-id m) l)) '())
+     (hash-set! remaining (msg-id m) (msg-size m))]
+    [(2) ; partial cancellation: fewer shares left
+     (hash-update! remaining (msg-id m) (λ (s) (- s (msg-size m))) 0)]
+    [(3) ; full cancellation: leaves the queue
+     (remove-live! (msg-price m) (msg-id m))
+     (hash-remove! remaining (msg-id m))]
+    [(4) ; visible execution: fewer shares; leaves the queue if fully filled
+     (hash-update! remaining (msg-id m) (λ (s) (- s (msg-size m))) 0)
+     (when (<= (hash-ref remaining (msg-id m) 0) 0)
+       (remove-live! (msg-price m) (msg-id m)))]
+    [else (void)]))
+
+;; Shares ahead of record r that were cancelled within T (before being executed)
+(define (cancelled-ahead r)
+  (for/sum ([p (hash-ref ahead-snapshot (rec-id r) '())])
+    (define id (car p))
+    (define cx (hash-ref first-cancel id #f))
+    (define ex (hash-ref first-exec id #f))
+    (if (and cx (<= (- cx (rec-time r)) T) (or (not ex) (< cx ex)))
+        (max 0 (cdr p))
+        0)))
+
+;; q-ahead: fraction of the shares ahead that get cancelled within T, measured on the morning
+(define q-ahead
+  (exact->inexact
+   (/ (for/sum ([r train]) (cancelled-ahead r))
+      (max 1 (for/sum ([r train]) (rec-ahead r))))))
+(printf "\nFraction of shares ahead cancelled within ~a s (q-ahead): ~a\n" T q-ahead)
+
+;; Simulation with a given cancellation fraction
+(define (sim-fill-q rate ahead qq)
+  (define n (exact-round (dist-sample (poisson-dist rate))))
+  (define executed
+    (for/sum ([i n]) (vector-ref exec-sizes (random (vector-length exec-sizes)))))
+  (> executed (* ahead (- 1 qq))))
+
+(define (pred-smc-qahead r)
+  (exact->inexact
+   (mean (for/list ([s (prev-states r)])
+           (if (sim-fill-q s (rec-ahead r) q-ahead) 1 0)))))
+
+(define (pred-fixed-qahead r)
+  (exact->inexact
+   (mean (for/list ([i 100])
+           (if (sim-fill-q fixed-rate (rec-ahead r) q-ahead) 1 0)))))
+
+(define ps-smc-qahead   (pairs pred-smc-qahead test))
+(define ps-fixed-qahead (pairs pred-fixed-qahead test))
+
+(printf "\nBrier scores with measured cancellations ahead:\n")
+(printf "  Full SMC, sim + q-ahead:   ~a\n" (brier ps-smc-qahead))
+(printf "  Fixed rate, sim + q-ahead: ~a\n" (brier ps-fixed-qahead))
+
+(plot-file (list
+            (function (λ (x) x) 0 1 #:color "gray" #:style 'dot #:label "perfect")
+            (points (calibration ps-smc-sim) #:color "red" #:sym 'fullcircle
+                    #:label "Full SMC (sim, no cancels)")
+            (points (calibration ps-smc-qahead) #:color "darkgreen" #:sym 'fullsquare
+                    #:label "Full SMC (sim + q-ahead)"))
+           "calibration-qahead.png"
            #:x-min 0 #:x-max 1 #:y-min 0 #:y-max 1
            #:x-label "predicted fill probability" #:y-label "fraction actually filled")
